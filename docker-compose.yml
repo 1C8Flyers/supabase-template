@@ -1,0 +1,219 @@
+version: "3.9"
+
+# Each app gets its own default network (named from APP_SLUG) plus the shared Traefik network.
+networks:
+  default:
+    name: ${APP_SLUG}_default
+  proxy:
+    external: true
+
+volumes:
+  db_data:
+  storage_data:
+  functions:
+  devnull: # used by services that expect a volume mount but we don't persist
+
+services:
+  db:
+    image: supabase/postgres:15.6.1.2
+    container_name: ${APP_SLUG}-db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: ${POSTGRES_PORT-5432}
+      # Supabase init scripts (extensions, roles) are baked into the image.
+      # log_min_messages=fatal reduces noise from Realtime by default.
+      POSTGRES_LOG_MIN_MESSAGES: fatal
+    volumes:
+      - db_data:/var/lib/postgresql/data
+
+  supavisor: # pooled connections (transactional + session)
+    image: supabase/supavisor:1.2.2
+    container_name: ${APP_SLUG}-supavisor
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db:${POSTGRES_PORT-5432}/postgres
+      POOLER_PORT: ${POOLER_PROXY_PORT_TRANSACTION-6543}
+      POOLER_PORT_SESSION: ${POSTGRES_PORT-5432}
+      POOLER_TENANT_ID: ${POOLER_TENANT_ID-your-tenant-id}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE}
+      LOG_LEVEL: info
+
+  auth:
+    image: supabase/gotrue:v2.151.2
+    container_name: ${APP_SLUG}-auth
+    restart: unless-stopped
+    depends_on:
+      supavisor:
+        condition: service_started
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      GOTRUE_SITE_URL: ${SITE_URL}
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@supavisor:${POSTGRES_PORT-5432}/postgres
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: ${SMTP_HOST:-false}
+      GOTRUE_SMTP_HOST: ${SMTP_HOST:-}
+      GOTRUE_SMTP_PORT: ${SMTP_PORT:-}
+      GOTRUE_SMTP_USER: ${SMTP_USERNAME:-}
+      GOTRUE_SMTP_PASS: ${SMTP_PASSWORD:-}
+      GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL:-}
+      GOTRUE_URI_ALLOW_LIST: ${GOTRUE_URI_ALLOW_LIST:-}
+      LOG_LEVEL: info
+
+  rest: # PostgREST
+    image: postgrest/postgrest:v12.2.5
+    container_name: ${APP_SLUG}-rest
+    restart: unless-stopped
+    depends_on:
+      supavisor:
+        condition: service_started
+    environment:
+      PGRST_DB_URI: postgres://postgres:${POSTGRES_PASSWORD}@supavisor:${POOLER_PROXY_PORT_TRANSACTION-6543}/postgres
+      PGRST_DB_SCHEMAS: public, storage, graphql_public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_LOG_LEVEL: info
+
+  realtime:
+    image: supabase/realtime:v2.24.2
+    container_name: ${APP_SLUG}-realtime
+    restart: unless-stopped
+    depends_on:
+      supavisor:
+        condition: service_started
+    environment:
+      DB_HOST: supavisor
+      DB_NAME: postgres
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_PORT: ${POSTGRES_PORT-5432}
+      PORT: 4000
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE}
+      LOG_LEVEL: info
+
+  storage:
+    image: supabase/storage-api:v1.0.8
+    container_name: ${APP_SLUG}-storage
+    restart: unless-stopped
+    depends_on:
+      supavisor:
+        condition: service_started
+    environment:
+      ANON_KEY: ${ANON_KEY}
+      SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      POSTGREST_URL: http://rest:3000
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@supavisor:${POSTGRES_PORT-5432}/postgres
+      PGOPTIONS: -c search_path=storage,public
+      FILE_SIZE_LIMIT: 52428800
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      REGION: local
+      ENABLE_IMAGE_TRANSFORMATION: "true"
+    volumes:
+      - storage_data:/var/lib/storage
+
+  imgproxy: # optional but useful for Storage images
+    image: darthsim/imgproxy:v3.22.0
+    container_name: ${APP_SLUG}-imgproxy
+    restart: unless-stopped
+    environment:
+      IMGPROXY_LOCAL_FILESYSTEM_ROOT: /var/lib/storage
+      IMGPROXY_KEY: ""
+      IMGPROXY_SALT: ""
+    depends_on:
+      storage:
+        condition: service_started
+    volumes:
+      - storage_data:/var/lib/storage:ro
+
+  functions: # Edge Functions runtime (local)
+    image: supabase/edge-runtime:v1.50.3
+    container_name: ${APP_SLUG}-functions
+    restart: unless-stopped
+    environment:
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_ANON_KEY: ${ANON_KEY}
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
+      VERIFY_JWT: "true"
+      JWT_SECRET: ${JWT_SECRET}
+    volumes:
+      - functions:/home/deno/functions
+      - devnull:/home/deno/.npm
+
+  studio:
+    image: supabase/studio:20241028-a265374
+    container_name: ${APP_SLUG}-studio
+    restart: unless-stopped
+    depends_on:
+      rest:
+        condition: service_started
+      auth:
+        condition: service_started
+    environment:
+      STUDIO_PG_META_URL: http://meta:8080
+      SUPABASE_PUBLIC_URL: ${SUPABASE_PUBLIC_URL}
+      NEXT_TELEMETRY_DISABLED: "1"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+
+  meta: # postgres-meta (used by Studio)
+    image: supabase/postgres-meta:v0.82.4
+    container_name: ${APP_SLUG}-meta
+    restart: unless-stopped
+    depends_on:
+      supavisor:
+        condition: service_started
+    environment:
+      PG_META_DB_HOST: supavisor
+      PG_META_DB_PORT: ${POSTGRES_PORT-5432}
+      PG_META_DB_NAME: postgres
+      PG_META_DB_USER: postgres
+      PG_META_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      PG_META_DB_SSL: "false"
+
+  kong: # API Gateway in front of everything (NO HOST PORTS)
+    image: supabase/kong:2.8.3
+    container_name: ${APP_SLUG}-kong
+    restart: unless-stopped
+    depends_on:
+      - auth
+      - rest
+      - realtime
+      - storage
+      - functions
+      - studio
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /var/lib/kong/kong.yml
+      KONG_DNS_RESOLVER: 127.0.0.11
+      KONG_LUA_PACKAGE_PATH: /opt/?.lua
+      KONG_LOG_LEVEL: info
+    volumes:
+      - devnull:/var/lib/kong # keep ephemeral
+      # If you customize kong.yml, mount it here (left out to keep template simple)
+    networks:
+      - default
+      - proxy
+    labels:
+      - "traefik.enable=true"
+
+      # Route API via Kong internal :8000
+      - "traefik.http.routers.${APP_SLUG}-api.entrypoints=web"
+      - "traefik.http.routers.${APP_SLUG}-api.rule=Host(`${API_HOST}`)"
+      - "traefik.http.services.${APP_SLUG}-api.loadbalancer.server.port=8000"
+
+      # Route Studio via the same gateway :8000
+      - "traefik.http.routers.${APP_SLUG}-studio.entrypoints=web"
+      - "traefik.http.routers.${APP_SLUG}-studio.rule=Host(`${STUDIO_HOST}`)"
+      - "traefik.http.services.${APP_SLUG}-studio.loadbalancer.server.port=8000"
